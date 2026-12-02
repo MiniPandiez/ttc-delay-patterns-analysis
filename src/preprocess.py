@@ -1,104 +1,118 @@
+"""Load raw TTC delay logs and turn them into a validated analysis table."""
+
 from __future__ import annotations
 
-import re
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
+from .schema import MAX_PLAUSIBLE_DELAY_MINUTES, detect_columns, normalize_column_name
 
-def normalize_column_names(columns):
-    """Normalize raw column names into lowercase snake_case."""
-    cleaned = []
-    for col in columns:
-        value = str(col).strip().lower()
-        value = re.sub(r"[^a-z0-9]+", "_", value)
-        value = re.sub(r"_+", "_", value).strip("_")
-        cleaned.append(value)
-    return cleaned
+MISSING_TOKENS = ["", "nan", "NaN", "None", "null"]
 
 
-def parse_datetime_column(df: pd.DataFrame, date_col: str, time_col: str | None = None):
-    """Create a single datetime series from date and optional time columns."""
-    if date_col not in df.columns:
-        raise KeyError(f"Date column '{date_col}' not found in dataset.")
+class EmptyDatasetError(ValueError):
+    """Raised when no rows survive validation."""
 
-    date_values = df[date_col].astype(str)
-    if time_col and time_col in df.columns:
-        combined = date_values + " " + df[time_col].astype(str)
+
+@dataclass
+class QualityReport:
+    """What the pipeline kept and why it rejected the rest."""
+
+    rows_in: int
+    rows_out: int
+    rejected: dict[str, int] = field(default_factory=dict)
+    missing_route: int = 0
+    missing_location: int = 0
+
+    @property
+    def rows_rejected(self) -> int:
+        return self.rows_in - self.rows_out
+
+    def to_dict(self) -> dict:
+        return {**asdict(self), "rows_rejected": self.rows_rejected}
+
+
+def load_raw(path: str | Path) -> pd.DataFrame:
+    """Read a CSV as text, so every value is validated explicitly."""
+    raw = pd.read_csv(path, dtype=str)
+    raw.columns = [normalize_column_name(name) for name in raw.columns]
+    return raw
+
+
+def _clean_text(series: pd.Series) -> pd.Series:
+    """Strip whitespace and turn placeholder tokens into real missing values."""
+    text = series.str.strip()
+    return text.mask(text.isin(MISSING_TOKENS))
+
+
+def clean(raw: pd.DataFrame) -> tuple[pd.DataFrame, QualityReport]:
+    """Validate raw rows, reject bad ones with a reason, and return the rest.
+
+    Rows with a missing delay are rejected rather than filled with zero.
+    A zero fill would pull averages down and hide missing data.
+    """
+    cols = detect_columns(raw.columns)
+    index = raw.index
+
+    date_text = _clean_text(raw[cols.date])
+    if cols.time is not None:
+        time_text = _clean_text(raw[cols.time]).fillna("")
+        timestamp = pd.to_datetime(date_text.str.cat(time_text, sep=" "), errors="coerce")
     else:
-        combined = date_values
+        timestamp = pd.to_datetime(date_text, errors="coerce")
 
-    return pd.to_datetime(combined, errors="coerce")
-
-
-def detect_common_columns(df: pd.DataFrame):
-    """Map a variety of common TTC column names to canonical names."""
-    col_map = {str(c).strip().lower(): c for c in df.columns}
-
-    def find(*choices):
-        for choice in choices:
-            if choice in col_map:
-                return col_map[choice]
-        return None
-
-    return {
-        "date": find("date", "datetime", "timestamp", "incident_date", "occurred_at", "report_date"),
-        "time": find("time", "incident_time", "occurred_time", "time_of_day"),
-        "route": find("route", "route_number", "line", "route_name", "vehicle_route"),
-        "location": find("location", "stop", "station", "station_name", "stop_name", "place", "area"),
-        "delay": find("delay_minutes", "delay_min", "minutes_delay", "delay", "delay_time", "minutes"),
-        "type": find("incident_type", "type", "delay_type", "reason", "cause"),
-    }
-
-
-def clean_numeric_series(series: pd.Series):
-    """Convert numeric-like text values to floats and replace invalid values with NaN."""
-    cleaned = pd.to_numeric(series.astype(str).str.replace(",", "", regex=False), errors="coerce")
-    return cleaned
-
-
-def load_and_clean_dataset(path: str | Path) -> pd.DataFrame:
-    """Load the TTC data, normalize fields, and return an analysis-ready DataFrame."""
-    csv_path = Path(path)
-    df = pd.read_csv(csv_path)
-    df.columns = normalize_column_names(df.columns)
-
-    mapping = detect_common_columns(df)
-    date_col = mapping["date"]
-    if date_col is None:
-        raise ValueError("Could not detect a valid date column in the dataset.")
-
-    time_col = mapping["time"]
-    route_col = mapping["route"]
-    location_col = mapping["location"]
-    delay_col = mapping["delay"]
-    type_col = mapping["type"]
-
-    df["route"] = df[route_col].astype(str).str.strip() if route_col else pd.NA
-    df["location"] = df[location_col].astype(str).str.strip() if location_col else pd.NA
-    df["incident_type"] = df[type_col].astype(str).str.strip() if type_col else pd.NA
-
-    df["timestamp"] = parse_datetime_column(df, date_col, time_col)
-    df = df.dropna(subset=["timestamp"]).copy()
-
-    if delay_col is not None:
-        df["delay_minutes"] = clean_numeric_series(df[delay_col])
-    else:
-        df["delay_minutes"] = pd.NA
-
-    df["delay_minutes"] = pd.to_numeric(df["delay_minutes"], errors="coerce")
-    df["delay_minutes"] = df["delay_minutes"].fillna(0)
-
-    df["route"] = df["route"].replace({"nan": pd.NA, "None": pd.NA})
-    df["location"] = df["location"].replace({"nan": pd.NA, "None": pd.NA})
-    df["incident_type"] = df["incident_type"].replace({"nan": pd.NA, "None": pd.NA})
-
-    df["year"] = df["timestamp"].dt.year
-    df["month"] = df["timestamp"].dt.month
-    df["day_of_week"] = df["timestamp"].dt.day_name()
-    df["hour"] = df["timestamp"].dt.hour
-    df["time_bucket"] = df["hour"].apply(
-        lambda h: "Late Night" if h < 5 else "Morning" if h < 12 else "Afternoon" if h < 17 else "Evening"
+    delay = pd.to_numeric(
+        raw[cols.delay].str.replace(",", "", regex=False).str.strip(),
+        errors="coerce",
     )
 
-    return df.sort_values("timestamp").reset_index(drop=True)
+    def optional(column: str | None) -> pd.Series:
+        if column is None:
+            return pd.Series(np.nan, index=index, dtype="object")
+        return _clean_text(raw[column])
+
+    frame = pd.DataFrame(
+        {
+            "timestamp": timestamp,
+            "delay_minutes": delay,
+            "route": optional(cols.route),
+            "location": optional(cols.location),
+            "incident_type": optional(cols.incident_type),
+        },
+        index=index,
+    )
+
+    checks = [
+        ("unparseable_timestamp", timestamp.isna()),
+        ("missing_delay", delay.isna()),
+        ("negative_delay", delay < 0),
+        ("implausible_delay", delay > MAX_PLAUSIBLE_DELAY_MINUTES),
+    ]
+
+    keep = pd.Series(True, index=index)
+    rejected: dict[str, int] = {}
+    for reason, bad in checks:
+        hits = bad.astype(bool) & keep
+        rejected[reason] = int(hits.sum())
+        keep &= ~hits
+
+    if not keep.any():
+        raise EmptyDatasetError("No rows passed validation; check the file's date and delay columns.")
+
+    clean_frame = frame.loc[keep].sort_values("timestamp", kind="stable").reset_index(drop=True)
+    clean_frame["year"] = clean_frame["timestamp"].dt.year
+    clean_frame["month"] = clean_frame["timestamp"].dt.month
+    clean_frame["hour"] = clean_frame["timestamp"].dt.hour
+    clean_frame["day_of_week"] = clean_frame["timestamp"].dt.day_name()
+
+    report = QualityReport(
+        rows_in=len(raw),
+        rows_out=len(clean_frame),
+        rejected={reason: count for reason, count in rejected.items() if count},
+        missing_route=int(clean_frame["route"].isna().sum()),
+        missing_location=int(clean_frame["location"].isna().sum()),
+    )
+    return clean_frame, report

@@ -1,10 +1,17 @@
 """TTC delay analysis package."""
 
 from .analysis import compute_time_series_metrics, summarize_delay_patterns
-from .preprocess import load_and_clean_dataset
+from .pipeline import run_pipeline
+from .preprocess import EmptyDatasetError, QualityReport, clean, load_raw
+from .schema import SchemaError
 
 __all__ = [
-    "load_and_clean_dataset",
-    "summarize_delay_patterns",
+    "EmptyDatasetError",
+    "QualityReport",
+    "SchemaError",
+    "clean",
     "compute_time_series_metrics",
+    "load_raw",
+    "run_pipeline",
+    "summarize_delay_patterns",
 ]
